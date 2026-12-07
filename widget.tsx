@@ -608,7 +608,7 @@ function TodoWidgetView({
 }
 
 async function render() {
-  const nextRefresh = new Date(Date.now() + 5 * 60 * 1000)
+  const nextRefresh = new Date(Date.now() + 60 * 1000)
   try {
     const token = getSavedToken()
     if (!token) {
