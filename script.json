@@ -1,0 +1,20 @@
+{
+  "name": "Notion-Todos",
+  "version": "1.0.0",
+  "description": "Interaktives Notion To-Do-Widget (Heute, Woche, Offen) mit Optimistic UI, Undo & Quick-Add",
+  "icon": "checklist",
+  "color": "#4D74FF",
+  "entry": "index.tsx",
+  "runInApp": false,
+  "intentInputTypes": [
+    "text"
+  ],
+  "localizedNames": {
+    "de": "Notion-Todos",
+    "en": "Notion-Todos"
+  },
+  "localizedDescriptions": {
+    "de": "Interaktives To-Do-Widget mit Deadlines, Tabs, Sofort-Abhaken & Undo",
+    "en": "Interactive Notion To-Do widget with deadlines, tabs, instant check-off & undo"
+  }
+}
