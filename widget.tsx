@@ -7,6 +7,7 @@ import {
   Script,
   Spacer,
   Text,
+  Toggle,
   VStack,
   Widget,
   ZStack,
@@ -138,8 +139,13 @@ function InteractiveTodoRow({
         padding={{ horizontal: 8 }}
         frame={{ width: innerW, height: rowH }}
       >
-        {/* Main tap target: checks off in green (and tapping ✓ again unchecks immediately!) */}
-        <Button intent={TodoActionIntent(`toggle:${item.id}`)} buttonStyle="plain">
+        {/* Main tap target: native iOS WidgetKit Toggle for instant SpringBoard press & toggle feedback */}
+        <Toggle
+          value={item.done}
+          intent={TodoActionIntent(`toggle:${item.id}`)}
+          toggleStyle="button"
+          buttonStyle="plain"
+        >
           <HStack
             spacing={7}
             alignment="center"
@@ -171,7 +177,7 @@ function InteractiveTodoRow({
 
             <Spacer />
           </HStack>
-        </Button>
+        </Toggle>
 
         {showCategory && item.category && !item.done ? (
           <Text

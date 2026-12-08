@@ -1,6 +1,6 @@
 {
   "name": "Notion-Todos",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "Interaktives Notion To-Do-Widget (Heute, Woche, Offen) mit Optimistic UI, Undo & Quick-Add",
   "icon": "checklist",
   "color": "#4D74FF",

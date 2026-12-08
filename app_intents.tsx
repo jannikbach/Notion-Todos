@@ -22,6 +22,18 @@ let writeQueue: Promise<void> = Promise.resolve()
 
 const VALID_TABS: TodoTab[] = ["today", "week", "open", "done"]
 
+function tryHaptic(kind: "select" | "done") {
+  try {
+    if (kind === "done") {
+      HapticFeedback.mediumImpact()
+    } else {
+      HapticFeedback.selection()
+    }
+  } catch {
+    // Ignored when iOS WidgetExtension blocks background haptics
+  }
+}
+
 /**
  * Payload formats:
  * - "refresh"
@@ -36,6 +48,7 @@ export const TodoActionIntent = AppIntentManager.register({
   name: "TodoActionIntent",
   protocol: AppIntentProtocol.AppIntent,
   perform: async (payload: string) => {
+    tryHaptic(payload.startsWith("toggle:") ? "done" : "select")
     // Pure local UI interactions (tab switch, pagination, inline completed toggle) need zero network wait!
     if (payload.startsWith("tab:")) {
       const nextTab = payload.slice(4) as TodoTab
