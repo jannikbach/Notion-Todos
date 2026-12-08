@@ -13,6 +13,7 @@ export const LAST_ERROR_KEY = "notion.todos.last-error.v1"
 export const OPTIMISTIC_TS_KEY = "notion.todos.optimistic-ts.v1"
 export const OP_SEQ_KEY = "notion.todos.op-seq.v1"
 export const CONFIRMED_WRITES_KEY = "notion.todos.confirmed-writes.v1"
+export const PENDING_OPS_KEY = "notion.todos.pending-ops.v1"
 
 interface ConfirmedWriteEntry {
   done?: boolean
@@ -21,7 +22,19 @@ interface ConfirmedWriteEntry {
   ts: number
 }
 
+export interface PendingTodoOp {
+  opId: number
+  todoId: string
+  done?: boolean
+  completedAtIso?: string | null
+  pinnedToday?: boolean
+  queuedAt: number
+  sendingAt?: number
+}
+
 const CONFIRMED_WRITE_TTL_MS = 30000
+const SENDING_CLAIM_TTL_MS = 12000
+let inMemoryFlushChain: Promise<void> = Promise.resolve()
 
 export const ZONE = "Europe/Berlin"
 const DAY_MS = 86400000
@@ -251,6 +264,48 @@ function getActiveConfirmedWrites(): Record<string, ConfirmedWriteEntry> {
 
 export function saveSnapshot(snap: CachedTodoSnapshot): void {
   Storage.set(SNAPSHOT_KEY, snap)
+}
+
+export function getPendingTodoOps(): PendingTodoOp[] {
+  const list = Storage.get<PendingTodoOp[]>(PENDING_OPS_KEY)
+  return Array.isArray(list) ? list : []
+}
+
+function savePendingTodoOps(ops: PendingTodoOp[]): void {
+  if (ops.length === 0) {
+    Storage.remove(PENDING_OPS_KEY)
+  } else {
+    Storage.set(PENDING_OPS_KEY, ops)
+  }
+}
+
+export function enqueuePendingTodoOp(
+  todoId: string,
+  patch: { done?: boolean; completedAtIso?: string | null; pinnedToday?: boolean }
+): void {
+  const nowTs = Date.now()
+  const ops = getPendingTodoOps()
+  // Coalesce into existing unclaimed op for the same todoId so rapid double-taps merge cleanly
+  for (let i = ops.length - 1; i >= 0; i--) {
+    const existing = ops[i]
+    const isClaimed = Boolean(existing.sendingAt && nowTs - existing.sendingAt < SENDING_CLAIM_TTL_MS)
+    if (existing.todoId === todoId && !isClaimed) {
+      ops[i] = {
+        ...existing,
+        ...patch,
+        queuedAt: nowTs,
+      }
+      savePendingTodoOps(ops)
+      return
+    }
+  }
+  ops.push({
+    opId: nextOpSeq(),
+    todoId,
+    ...patch,
+    queuedAt: nowTs,
+  })
+  savePendingTodoOps(ops)
 }
 
 export function areSnapshotsEqual(a: CachedTodoSnapshot | null, b: CachedTodoSnapshot | null): boolean {
@@ -558,11 +613,17 @@ export async function fetchFreshTodoSnapshot(
   }
 
   const confirmed = getActiveConfirmedWrites()
+  const pendingByTodo = new Map<string, PendingTodoOp>()
+  for (const op of getPendingTodoOps()) {
+    const prev = pendingByTodo.get(op.todoId)
+    pendingByTodo.set(op.todoId, { ...prev, ...op })
+  }
+
   const items: TodoItem[] = []
   for (const r of rows) {
     const parsed = parseTodoRow(r)
     if (parsed) {
-      // Protect confirmed PATCH 200 OK writes against Notion's 0.5-3s /query search-index lag
+      // 1. Protect confirmed PATCH 200 OK writes against Notion's 0.5-3s /query search-index lag
       const cw = confirmed[parsed.id]
       if (cw) {
         if (typeof cw.done === "boolean") {
@@ -571,6 +632,17 @@ export async function fetchFreshTodoSnapshot(
         }
         if (typeof cw.pinnedToday === "boolean") {
           parsed.pinnedToday = cw.pinnedToday
+        }
+      }
+      // 2. Overlay any not-yet-flushed background queue ops so optimistic taps never revert
+      const pend = pendingByTodo.get(parsed.id)
+      if (pend) {
+        if (typeof pend.done === "boolean") {
+          parsed.done = pend.done
+          parsed.completedAtIso = pend.completedAtIso ?? null
+        }
+        if (typeof pend.pinnedToday === "boolean") {
+          parsed.pinnedToday = pend.pinnedToday
         }
       }
       items.push(parsed)
@@ -584,6 +656,71 @@ export async function fetchFreshTodoSnapshot(
   }
 }
 
+export async function flushPendingTodoOps(
+  token: string,
+  onFatalErrorReload?: () => void
+): Promise<void> {
+  const run = inMemoryFlushChain.then(async () => {
+    for (let guard = 0; guard < 25; guard++) {
+      const nowTs = Date.now()
+      const ops = getPendingTodoOps()
+      const nextIdx = ops.findIndex(
+        (o) => !o.sendingAt || nowTs - o.sendingAt >= SENDING_CLAIM_TTL_MS
+      )
+      if (nextIdx === -1) break
+
+      const target = { ...ops[nextIdx], sendingAt: nowTs }
+      ops[nextIdx] = target
+      savePendingTodoOps(ops)
+
+      try {
+        if (typeof target.done === "boolean") {
+          await patchTodoCompletion(token, target.todoId, target.done)
+        }
+        if (typeof target.pinnedToday === "boolean") {
+          await patchTodoPinnedToday(token, target.todoId, target.pinnedToday)
+        }
+        const remaining = getPendingTodoOps().filter((o) => o.opId !== target.opId)
+        savePendingTodoOps(remaining)
+        setLastActionError(null)
+      } catch (e: any) {
+        const msg = String(e?.message || "Fehler beim Speichern in Notion.")
+        const isAuthOrPermError =
+          msg.includes("401") || msg.includes("403") || msg.includes("404") || msg.includes("400")
+
+        if (isAuthOrPermError) {
+          // Drop permanent error op, surface clear error banner, and rollback snapshot
+          const remaining = getPendingTodoOps().filter((o) => o.opId !== target.opId)
+          savePendingTodoOps(remaining)
+          setLastActionError(msg)
+          const cfg = getDbConfig()
+          if (cfg) {
+            try {
+              clearOptimisticRender()
+              const rollback = await fetchFreshTodoSnapshot(token, cfg, new Date())
+              saveSnapshot(rollback)
+              markOptimisticRender()
+            } catch {
+              // ignore offline
+            }
+          }
+          onFatalErrorReload?.()
+        } else {
+          // Transient network glitch: unclaim so the next refresh retries automatically without losing the tap!
+          const updated = getPendingTodoOps().map((o) =>
+            o.opId === target.opId ? { ...o, sendingAt: undefined } : o
+          )
+          savePendingTodoOps(updated)
+          break
+        }
+      }
+    }
+  })
+
+  inMemoryFlushChain = run.catch(() => {})
+  await run
+}
+
 export async function loadTodoSnapshot(
   token: string,
   cfg: TodoDbConfig,
@@ -594,6 +731,7 @@ export async function loadTodoSnapshot(
     const cached = getCachedSnapshot(now)
     if (cached) return cached
   }
+  await flushPendingTodoOps(token)
   const fresh = await fetchFreshTodoSnapshot(token, cfg, now)
   saveSnapshot(fresh)
   return fresh

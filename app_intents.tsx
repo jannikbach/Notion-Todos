@@ -1,55 +1,33 @@
 import { AppIntentManager, AppIntentProtocol, Widget } from "scripting"
 import {
-  clearOptimisticRender,
-  currentOpSeq,
+  enqueuePendingTodoOp,
   ensureTodoDbConfig,
   fetchFreshTodoSnapshot,
+  flushPendingTodoOps,
   getLatestSnapshotForMutation,
   getSavedToken,
   getUIState,
   markOptimisticRender,
-  nextOpSeq,
-  patchTodoCompletion,
-  patchTodoPinnedToday,
   saveSnapshot,
   saveUIState,
   setLastActionError,
   TodoTab,
 } from "./notion"
 
-// Serialize background Notion writes so rapid multi-taps execute cleanly in order
-let writeQueue: Promise<void> = Promise.resolve()
-
 const VALID_TABS: TodoTab[] = ["today", "week", "open", "done"]
 
-function tryHaptic(kind: "select" | "done") {
-  try {
-    if (kind === "done") {
-      HapticFeedback.mediumImpact()
-    } else {
-      HapticFeedback.selection()
-    }
-  } catch {
-    // Ignored when iOS WidgetExtension blocks background haptics
-  }
-}
-
 /**
- * Payload formats:
- * - "refresh"
- * - "tab:today" | "tab:week" | "tab:open" | "tab:done"
- * - "page:prev" | "page:next"
- * - "toggle-inline"
- * - "toggle:<todoId>"
- * - "undo"
- * - "pin:<todoId>"
+ * IMPORTANT PERFORMANCE NOTE (iOS WidgetKit):
+ * Apple's WidgetKit delays redrawing the widget UI until `AppIntent.perform()` returns!
+ * Therefore, all interactive taps (`toggle`, `undo`, `pin`, `tab`, `page`) mutate local
+ * Storage + durable PendingQueue synchronously (~2ms), trigger `Widget.reloadAll()`,
+ * kick off `void flushPendingTodoOps(...)` WITHOUT awaiting the slow Notion network call,
+ * and return immediately so the Home Screen UI updates in ~50-100ms!
  */
 export const TodoActionIntent = AppIntentManager.register({
   name: "TodoActionIntent",
   protocol: AppIntentProtocol.AppIntent,
   perform: async (payload: string) => {
-    tryHaptic(payload.startsWith("toggle:") ? "done" : "select")
-    // Pure local UI interactions (tab switch, pagination, inline completed toggle) need zero network wait!
     if (payload.startsWith("tab:")) {
       const nextTab = payload.slice(4) as TodoTab
       if (VALID_TABS.includes(nextTab)) {
@@ -88,15 +66,15 @@ export const TodoActionIntent = AppIntentManager.register({
       return
     }
 
-    const cfg = await ensureTodoDbConfig(token)
-    if (!cfg) {
-      setLastActionError("Aufgaben-DB fehlt – öffne Notion-Todos zum Verbinden.")
-      Widget.reloadAll()
-      return
-    }
-
     if (!payload || payload === "refresh") {
+      const cfg = await ensureTodoDbConfig(token)
+      if (!cfg) {
+        setLastActionError("Aufgaben-DB fehlt – öffne Notion-Todos zum Verbinden.")
+        Widget.reloadAll()
+        return
+      }
       try {
+        await flushPendingTodoOps(token)
         const fresh = await fetchFreshTodoSnapshot(token, cfg, new Date())
         saveSnapshot(fresh)
         setLastActionError(null)
@@ -110,67 +88,31 @@ export const TodoActionIntent = AppIntentManager.register({
 
     const now = new Date()
 
-    // Handle 1-tap "Pin / Unpin for Today" (☀︎ button)
+    // 1-Tap "Pin / Unpin for Today" (☀︎ button) — ZERO network await before returning!
     if (payload.startsWith("pin:")) {
       const todoId = payload.slice(4)
       if (!todoId) return
-      const seq = nextOpSeq()
-      let targetPinned = true
-      let hadOptimistic = false
 
       const snap = getLatestSnapshotForMutation(now)
       if (snap) {
         const item = snap.items.find((x) => x.id === todoId)
         if (item) {
-          targetPinned = !item.pinnedToday
-          item.pinnedToday = targetPinned
+          const nextPinned = !item.pinnedToday
+          item.pinnedToday = nextPinned
           snap.updatedAt = Date.now()
           saveSnapshot(snap)
+          enqueuePendingTodoOp(todoId, { pinnedToday: nextPinned })
           setLastActionError(null)
           markOptimisticRender()
-          hadOptimistic = true
           Widget.reloadAll()
+          void flushPendingTodoOps(token, () => Widget.reloadAll())
+          return
         }
       }
-
-      const task = writeQueue.then(async () => {
-        try {
-          const updatedItem = await patchTodoPinnedToday(token, todoId, targetPinned)
-          setLastActionError(null)
-          if (currentOpSeq() !== seq) return
-
-          const latestSnap = getLatestSnapshotForMutation(new Date())
-          if (latestSnap && updatedItem) {
-            latestSnap.items = latestSnap.items.map((x) =>
-              x.id === todoId ? updatedItem : x
-            )
-            latestSnap.updatedAt = Date.now()
-            saveSnapshot(latestSnap)
-          }
-          if (!hadOptimistic) {
-            markOptimisticRender()
-            Widget.reloadAll()
-          }
-        } catch (e: any) {
-          setLastActionError(e?.message || "Konnte Heute-Fokus nicht speichern.")
-          try {
-            clearOptimisticRender()
-            const rollback = await fetchFreshTodoSnapshot(token, cfg, new Date())
-            saveSnapshot(rollback)
-            markOptimisticRender()
-          } catch {
-            // keep current state on network failure
-          }
-          Widget.reloadAll()
-        }
-      })
-
-      writeQueue = task.catch(() => {})
-      await task
       return
     }
 
-    // Handle Check-Off / Uncheck ("toggle:<id>") and Header "undo"
+    // 1-Tap Check-Off / Uncheck ("toggle:<id>") and "undo" — ZERO network await before returning!
     const ui = getUIState()
     let todoId = ""
     let forceUndone = false
@@ -186,26 +128,15 @@ export const TodoActionIntent = AppIntentManager.register({
     }
 
     if (!todoId) return
-    const seq = nextOpSeq()
-    let nextDone = !forceUndone
-    let hadOptimistic = false
 
-    // 1. INSTANT OPTIMISTIC UI UPDATE (~0ms network latency, works across midnight rollover too)
-    let snap = getLatestSnapshotForMutation(now)
-    if (!snap) {
-      try {
-        snap = await fetchFreshTodoSnapshot(token, cfg, now)
-      } catch {
-        snap = null
-      }
-    }
-
+    const snap = getLatestSnapshotForMutation(now)
     if (snap) {
       const item = snap.items.find((x) => x.id === todoId)
       if (item) {
-        nextDone = forceUndone ? false : !item.done
+        const nextDone = forceUndone ? false : !item.done
+        const completedIso = nextDone ? new Date().toISOString() : null
         item.done = nextDone
-        item.completedAtIso = nextDone ? new Date().toISOString() : null
+        item.completedAtIso = completedIso
         snap.updatedAt = Date.now()
         saveSnapshot(snap)
 
@@ -215,49 +146,15 @@ export const TodoActionIntent = AppIntentManager.register({
           ui.lastCompletedId = null
         }
         saveUIState(ui)
+
+        enqueuePendingTodoOp(todoId, { done: nextDone, completedAtIso: completedIso })
         setLastActionError(null)
         markOptimisticRender()
-        hadOptimistic = true
         Widget.reloadAll()
+        // Fire-and-forget: perform() returns immediately (~2ms) so WidgetKit redraws UI without waiting for Notion!
+        void flushPendingTodoOps(token, () => Widget.reloadAll())
+        return
       }
     }
-
-    // 2. AUTHORITATIVE NOTION PATCH (uses strongly consistent PATCH response directly instead of lagging /query index!)
-    const task = writeQueue.then(async () => {
-      try {
-        const updatedItem = await patchTodoCompletion(token, todoId, nextDone)
-        setLastActionError(null)
-
-        if (currentOpSeq() !== seq) return
-
-        const latestSnap = getLatestSnapshotForMutation(new Date())
-        if (latestSnap && updatedItem) {
-          latestSnap.items = latestSnap.items.map((x) =>
-            x.id === todoId ? updatedItem : x
-          )
-          latestSnap.updatedAt = Date.now()
-          saveSnapshot(latestSnap)
-        }
-
-        if (!hadOptimistic) {
-          markOptimisticRender()
-          Widget.reloadAll()
-        }
-      } catch (e: any) {
-        setLastActionError(e?.message || "Fehler beim Speichern in Notion.")
-        try {
-          clearOptimisticRender()
-          const rollback = await fetchFreshTodoSnapshot(token, cfg, new Date())
-          saveSnapshot(rollback)
-          markOptimisticRender()
-        } catch {
-          // Offline: keep error visible
-        }
-        Widget.reloadAll()
-      }
-    })
-
-    writeQueue = task.catch(() => {})
-    await task
   },
 })

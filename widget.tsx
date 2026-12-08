@@ -4,7 +4,6 @@ import {
   HStack,
   Image,
   RoundedRectangle,
-  Script,
   Spacer,
   Text,
   Toggle,
@@ -681,8 +680,6 @@ async function render() {
       <SetupHintWidget message={e?.message || "Notion-Todos konnte nicht geladen werden."} />,
       { policy: "after", date: nextRefresh }
     )
-  } finally {
-    Script.exit()
   }
 }
 
