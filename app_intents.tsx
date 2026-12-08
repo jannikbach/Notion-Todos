@@ -1,11 +1,10 @@
 import { AppIntentManager, AppIntentProtocol, Widget } from "scripting"
 import {
-  areSnapshotsEqual,
   clearOptimisticRender,
   currentOpSeq,
   ensureTodoDbConfig,
   fetchFreshTodoSnapshot,
-  getCachedSnapshot,
+  getLatestSnapshotForMutation,
   getSavedToken,
   getUIState,
   markOptimisticRender,
@@ -104,8 +103,9 @@ export const TodoActionIntent = AppIntentManager.register({
       if (!todoId) return
       const seq = nextOpSeq()
       let targetPinned = true
+      let hadOptimistic = false
 
-      const snap = getCachedSnapshot(now)
+      const snap = getLatestSnapshotForMutation(now)
       if (snap) {
         const item = snap.items.find((x) => x.id === todoId)
         if (item) {
@@ -115,28 +115,39 @@ export const TodoActionIntent = AppIntentManager.register({
           saveSnapshot(snap)
           setLastActionError(null)
           markOptimisticRender()
+          hadOptimistic = true
           Widget.reloadAll()
         }
       }
 
       const task = writeQueue.then(async () => {
         try {
-          await patchTodoPinnedToday(token, todoId, targetPinned)
-          if (currentOpSeq() !== seq) return
-          const expected = getCachedSnapshot(new Date())
-          const verified = await fetchFreshTodoSnapshot(token, cfg, new Date())
-          if (currentOpSeq() !== seq) return
-          const matches = areSnapshotsEqual(expected, verified)
-          saveSnapshot(verified)
+          const updatedItem = await patchTodoPinnedToday(token, todoId, targetPinned)
           setLastActionError(null)
-          if (matches) {
-            clearOptimisticRender()
-          } else {
+          if (currentOpSeq() !== seq) return
+
+          const latestSnap = getLatestSnapshotForMutation(new Date())
+          if (latestSnap && updatedItem) {
+            latestSnap.items = latestSnap.items.map((x) =>
+              x.id === todoId ? updatedItem : x
+            )
+            latestSnap.updatedAt = Date.now()
+            saveSnapshot(latestSnap)
+          }
+          if (!hadOptimistic) {
             markOptimisticRender()
             Widget.reloadAll()
           }
         } catch (e: any) {
           setLastActionError(e?.message || "Konnte Heute-Fokus nicht speichern.")
+          try {
+            clearOptimisticRender()
+            const rollback = await fetchFreshTodoSnapshot(token, cfg, new Date())
+            saveSnapshot(rollback)
+            markOptimisticRender()
+          } catch {
+            // keep current state on network failure
+          }
           Widget.reloadAll()
         }
       })
@@ -164,9 +175,18 @@ export const TodoActionIntent = AppIntentManager.register({
     if (!todoId) return
     const seq = nextOpSeq()
     let nextDone = !forceUndone
+    let hadOptimistic = false
 
-    // 1. INSTANT OPTIMISTIC UI UPDATE (~0ms network latency)
-    const snap = getCachedSnapshot(now)
+    // 1. INSTANT OPTIMISTIC UI UPDATE (~0ms network latency, works across midnight rollover too)
+    let snap = getLatestSnapshotForMutation(now)
+    if (!snap) {
+      try {
+        snap = await fetchFreshTodoSnapshot(token, cfg, now)
+      } catch {
+        snap = null
+      }
+    }
+
     if (snap) {
       const item = snap.items.find((x) => x.id === todoId)
       if (item) {
@@ -184,34 +204,36 @@ export const TodoActionIntent = AppIntentManager.register({
         saveUIState(ui)
         setLastActionError(null)
         markOptimisticRender()
+        hadOptimistic = true
         Widget.reloadAll()
       }
     }
 
-    // 2. BACKGROUND NOTION PATCH + RECONCILIATION
+    // 2. AUTHORITATIVE NOTION PATCH (uses strongly consistent PATCH response directly instead of lagging /query index!)
     const task = writeQueue.then(async () => {
       try {
-        await patchTodoCompletion(token, todoId, nextDone)
-
-        if (currentOpSeq() !== seq) return
-
-        const expected = getCachedSnapshot(new Date())
-        const verified = await fetchFreshTodoSnapshot(token, cfg, new Date())
-        if (currentOpSeq() !== seq) return
-
-        const matches = areSnapshotsEqual(expected, verified)
-        saveSnapshot(verified)
+        const updatedItem = await patchTodoCompletion(token, todoId, nextDone)
         setLastActionError(null)
 
-        if (matches) {
-          clearOptimisticRender()
-        } else {
+        if (currentOpSeq() !== seq) return
+
+        const latestSnap = getLatestSnapshotForMutation(new Date())
+        if (latestSnap && updatedItem) {
+          latestSnap.items = latestSnap.items.map((x) =>
+            x.id === todoId ? updatedItem : x
+          )
+          latestSnap.updatedAt = Date.now()
+          saveSnapshot(latestSnap)
+        }
+
+        if (!hadOptimistic) {
           markOptimisticRender()
           Widget.reloadAll()
         }
       } catch (e: any) {
         setLastActionError(e?.message || "Fehler beim Speichern in Notion.")
         try {
+          clearOptimisticRender()
           const rollback = await fetchFreshTodoSnapshot(token, cfg, new Date())
           saveSnapshot(rollback)
           markOptimisticRender()
@@ -226,4 +248,3 @@ export const TodoActionIntent = AppIntentManager.register({
     await task
   },
 })
-

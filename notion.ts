@@ -12,6 +12,16 @@ export const UI_STATE_KEY = "notion.todos.ui-state.v1"
 export const LAST_ERROR_KEY = "notion.todos.last-error.v1"
 export const OPTIMISTIC_TS_KEY = "notion.todos.optimistic-ts.v1"
 export const OP_SEQ_KEY = "notion.todos.op-seq.v1"
+export const CONFIRMED_WRITES_KEY = "notion.todos.confirmed-writes.v1"
+
+interface ConfirmedWriteEntry {
+  done?: boolean
+  completedAtIso?: string | null
+  pinnedToday?: boolean
+  ts: number
+}
+
+const CONFIRMED_WRITE_TTL_MS = 30000
 
 export const ZONE = "Europe/Berlin"
 const DAY_MS = 86400000
@@ -199,6 +209,46 @@ export function getCachedSnapshot(now: Date): CachedTodoSnapshot | null {
   return snap
 }
 
+/**
+ * Returns the latest cached snapshot even across a midnight boundary (updating todayUtc),
+ * so the very first tap in the morning still knows each item's current done/pinned state.
+ */
+export function getLatestSnapshotForMutation(now: Date): CachedTodoSnapshot | null {
+  const snap = Storage.get<CachedTodoSnapshot>(SNAPSHOT_KEY)
+  if (!snap || !Array.isArray(snap.items)) {
+    return null
+  }
+  return {
+    ...snap,
+    todayUtc: berlinDateUtc(now),
+  }
+}
+
+function recordConfirmedWrite(id: string, patch: Omit<ConfirmedWriteEntry, "ts">): void {
+  const nowTs = Date.now()
+  const raw = Storage.get<Record<string, ConfirmedWriteEntry>>(CONFIRMED_WRITES_KEY) || {}
+  const cleaned: Record<string, ConfirmedWriteEntry> = {}
+  for (const [k, v] of Object.entries(raw)) {
+    if (v && nowTs - v.ts < CONFIRMED_WRITE_TTL_MS) {
+      cleaned[k] = v
+    }
+  }
+  cleaned[id] = { ...cleaned[id], ...patch, ts: nowTs }
+  Storage.set(CONFIRMED_WRITES_KEY, cleaned)
+}
+
+function getActiveConfirmedWrites(): Record<string, ConfirmedWriteEntry> {
+  const nowTs = Date.now()
+  const raw = Storage.get<Record<string, ConfirmedWriteEntry>>(CONFIRMED_WRITES_KEY) || {}
+  const active: Record<string, ConfirmedWriteEntry> = {}
+  for (const [k, v] of Object.entries(raw)) {
+    if (v && nowTs - v.ts < CONFIRMED_WRITE_TTL_MS) {
+      active[k] = v
+    }
+  }
+  return active
+}
+
 export function saveSnapshot(snap: CachedTodoSnapshot): void {
   Storage.set(SNAPSHOT_KEY, snap)
 }
@@ -255,10 +305,10 @@ async function notionReq(token: string, path: string, method = "GET", body?: unk
     }
     if (res.status === 401) throw new Error("Notion-Token ungültig (401).")
     if (res.status === 403) {
-      throw new Error("Keine Schreib-/Leserechte in Notion (403) – Integration berechtigen.")
+      throw new Error("Notion 403: Bitte in Notion-Integration „Inhalte aktualisieren“ aktivieren.")
     }
     if (res.status === 404) {
-      throw new Error("Datenbank/Seite in Notion nicht gefunden oder nicht geteilt (404).")
+      throw new Error("Aufgabe/DB in Notion nicht gefunden oder nicht geteilt (404).")
     }
     throw new Error(`Notion API ${res.status}${detail ? `: ${detail}` : ""}`)
   }
@@ -507,10 +557,24 @@ export async function fetchFreshTodoSnapshot(
     cursor = data.next_cursor
   }
 
+  const confirmed = getActiveConfirmedWrites()
   const items: TodoItem[] = []
   for (const r of rows) {
     const parsed = parseTodoRow(r)
-    if (parsed) items.push(parsed)
+    if (parsed) {
+      // Protect confirmed PATCH 200 OK writes against Notion's 0.5-3s /query search-index lag
+      const cw = confirmed[parsed.id]
+      if (cw) {
+        if (typeof cw.done === "boolean") {
+          parsed.done = cw.done
+          parsed.completedAtIso = cw.completedAtIso ?? parsed.completedAtIso
+        }
+        if (typeof cw.pinnedToday === "boolean") {
+          parsed.pinnedToday = cw.pinnedToday
+        }
+      }
+      items.push(parsed)
+    }
   }
 
   return {
@@ -539,25 +603,46 @@ export async function patchTodoCompletion(
   token: string,
   pageId: string,
   done: boolean
-): Promise<void> {
-  await notionReq(token, `/pages/${pageId}`, "PATCH", {
-    properties: {
-      Erledigt: { checkbox: done },
-      Erledigt_Am: done ? { date: { start: new Date().toISOString() } } : { date: null },
-    },
-  })
+): Promise<TodoItem | null> {
+  const completedIso = done ? new Date().toISOString() : null
+  let updatedPage: any
+  try {
+    updatedPage = await notionReq(token, `/pages/${pageId}`, "PATCH", {
+      properties: {
+        Erledigt: { checkbox: done },
+        Erledigt_Am: completedIso ? { date: { start: completedIso } } : { date: null },
+      },
+    })
+  } catch (e: any) {
+    // Fallback if user/agent created the DB without an "Erledigt_Am" date column (HTTP 400)
+    const msg = String(e?.message || "")
+    if (msg.includes("400") && msg.includes("Erledigt_Am")) {
+      updatedPage = await notionReq(token, `/pages/${pageId}`, "PATCH", {
+        properties: {
+          Erledigt: { checkbox: done },
+        },
+      })
+    } else {
+      throw e
+    }
+  }
+
+  recordConfirmedWrite(pageId, { done, completedAtIso: completedIso })
+  return parseTodoRow(updatedPage)
 }
 
 export async function patchTodoPinnedToday(
   token: string,
   pageId: string,
   pinnedToday: boolean
-): Promise<void> {
-  await notionReq(token, `/pages/${pageId}`, "PATCH", {
+): Promise<TodoItem | null> {
+  const updatedPage = await notionReq(token, `/pages/${pageId}`, "PATCH", {
     properties: {
       Heute: { checkbox: pinnedToday },
     },
   })
+  recordConfirmedWrite(pageId, { pinnedToday })
+  return parseTodoRow(updatedPage)
 }
 
 export async function createTodoInNotion(

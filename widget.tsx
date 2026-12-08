@@ -334,6 +334,18 @@ function TodoWidgetView({
           </Text>
         </HStack>
 
+        {actionError ? (
+          <Text
+            font={9}
+            fontWeight="semibold"
+            foregroundStyle={WARN_RED}
+            lineLimit={2}
+            minScaleFactor={0.75}
+          >
+            {actionError}
+          </Text>
+        ) : null}
+
         {pageItems.length === 0 ? (
           <VStack alignment="center" frame={{ maxWidth: "infinity", maxHeight: "infinity" }}>
             <Spacer />
@@ -437,6 +449,27 @@ function TodoWidgetView({
           </Text>
         ) : null}
       </HStack>
+
+      {actionError ? (
+        <HStack
+          spacing={5}
+          alignment="center"
+          padding={{ horizontal: 8, vertical: 4 }}
+          frame={{ width: innerW, alignment: "leading" }}
+          background={<RoundedRectangle fill="#FDE8E1" cornerRadius={7} />}
+        >
+          <Image systemName="exclamationmark.triangle.fill" font={10} foregroundStyle={WARN_RED} />
+          <Text
+            font={10}
+            fontWeight="semibold"
+            foregroundStyle={WARN_RED}
+            lineLimit={1}
+            minScaleFactor={0.75}
+          >
+            {actionError}
+          </Text>
+        </HStack>
+      ) : null}
 
       {/* MACROFACTOR PROGRESS BAR (4x4 Large & 4x6 ExtraLarge "Heute" Tab) */}
       {showProgressBar ? (
