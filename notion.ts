@@ -816,6 +816,56 @@ export async function createTodoInNotion(
   return parseTodoRow(created)
 }
 
+export async function updateTodoInNotion(
+  token: string,
+  pageId: string,
+  input: {
+    title: string
+    done: boolean
+    deadlineIso: string | null
+    pinnedToday: boolean
+    priority: TodoPriority
+    category: string
+  }
+): Promise<TodoItem | null> {
+  const completedIso = input.done ? new Date().toISOString() : null
+  const props: Record<string, unknown> = {
+    Aufgabe: { title: [{ text: { content: input.title.trim() } }] },
+    Erledigt: { checkbox: input.done },
+    Deadline: input.deadlineIso ? { date: { start: input.deadlineIso } } : { date: null },
+    Heute: { checkbox: input.pinnedToday },
+    "Priorität": input.priority ? { select: { name: input.priority } } : { select: null },
+    Kategorie: input.category.trim()
+      ? { select: { name: input.category.trim() } }
+      : { select: null },
+    Erledigt_Am: completedIso ? { date: { start: completedIso } } : { date: null },
+  }
+
+  let updated: any
+  try {
+    updated = await notionReq(token, `/pages/${pageId}`, "PATCH", { properties: props })
+  } catch (e: any) {
+    const msg = String(e?.message || "")
+    if (msg.includes("400") && msg.includes("Erledigt_Am")) {
+      const { Erledigt_Am: _omit, ...fallbackProps } = props
+      updated = await notionReq(token, `/pages/${pageId}`, "PATCH", { properties: fallbackProps })
+    } else {
+      throw e
+    }
+  }
+
+  recordConfirmedWrite(pageId, {
+    done: input.done,
+    completedAtIso: completedIso,
+    pinnedToday: input.pinnedToday,
+  })
+  return parseTodoRow(updated)
+}
+
+export async function archiveTodoInNotion(token: string, pageId: string): Promise<void> {
+  await notionReq(token, `/pages/${pageId}`, "PATCH", { archived: true })
+}
+
 function priorityRank(p: TodoPriority): number {
   if (p === "Hoch") return 0
   if (p === "Mittel") return 1

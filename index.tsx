@@ -19,6 +19,7 @@ import {
 } from "scripting"
 import {
   addDaysIso,
+  archiveTodoInNotion,
   autoCreateAndSeedTodoDatabase,
   berlinIsoDate,
   CachedTodoSnapshot,
@@ -42,6 +43,7 @@ import {
   TodoDbConfig,
   TodoPriority,
   TodoTab,
+  updateTodoInNotion,
 } from "./notion"
 
 type HexColor = `#${string}`
@@ -72,6 +74,7 @@ function TodosAppRoot() {
   const [dbConfig, setDbConfig] = useState<TodoDbConfig | null>(() => getDbConfig())
   const [snap, setSnap] = useState<CachedTodoSnapshot | null>(() => getCachedSnapshot(new Date()))
   const [showSetup, setShowSetup] = useState<boolean>(false)
+  const [editingItem, setEditingItem] = useState<EnrichedTodoItem | null>(null)
 
   const [activeTab, setActiveTab] = useState<TodoTab>("today")
   const [loading, setLoading] = useState<boolean>(false)
@@ -135,6 +138,59 @@ function TodosAppRoot() {
           } finally {
             setLoading(false)
           }
+        }}
+      />
+    )
+  }
+
+  if (editingItem) {
+    return (
+      <EditTodoView
+        item={editingItem}
+        onCancel={() => setEditingItem(null)}
+        onSave={async (updatedInput) => {
+          const updated = await updateTodoInNotion(token, editingItem.id, updatedInput)
+          if (snap) {
+            const nextItems = snap.items.map((x) =>
+              x.id === editingItem.id
+                ? updated || {
+                    ...x,
+                    title: updatedInput.title.trim(),
+                    done: updatedInput.done,
+                    deadlineIso: updatedInput.deadlineIso,
+                    pinnedToday: updatedInput.pinnedToday,
+                    priority: updatedInput.priority,
+                    category: updatedInput.category.trim(),
+                    completedAtIso: updatedInput.done ? new Date().toISOString() : null,
+                  }
+                : x
+            )
+            const nextSnap: CachedTodoSnapshot = {
+              ...snap,
+              items: nextItems,
+              updatedAt: Date.now(),
+            }
+            saveSnapshot(nextSnap)
+            markOptimisticRender()
+            setSnap(nextSnap)
+            Widget.reloadAll()
+          }
+          setEditingItem(null)
+        }}
+        onDelete={async () => {
+          await archiveTodoInNotion(token, editingItem.id)
+          if (snap) {
+            const nextSnap: CachedTodoSnapshot = {
+              ...snap,
+              items: snap.items.filter((x) => x.id !== editingItem.id),
+              updatedAt: Date.now(),
+            }
+            saveSnapshot(nextSnap)
+            markOptimisticRender()
+            setSnap(nextSnap)
+            Widget.reloadAll()
+          }
+          setEditingItem(null)
         }}
       />
     )
@@ -494,25 +550,36 @@ function TodosAppRoot() {
                         frame={{ maxWidth: "infinity" }}
                         background={<RoundedRectangle fill={rowBg} cornerRadius={11} />}
                       >
+                        {/* Left checkbox toggles completion */}
                         <Button
                           buttonStyle="borderless"
                           action={() => void handleToggleDone(item)}
                         >
-                          <HStack spacing={8} alignment="center">
-                            <Text
-                              font={12}
-                              fontWeight="bold"
-                              foregroundStyle={item.done ? "#2E9A62" : "#6E7480"}
-                              frame={{ width: 24, height: 24, alignment: "center" }}
-                              background={
-                                <RoundedRectangle
-                                  fill={item.done ? "#D4EFE0" : "#FFFFFF"}
-                                  cornerRadius={7}
-                                />
-                              }
-                            >
-                              {item.done ? "✓" : "○"}
-                            </Text>
+                          <Text
+                            font={12}
+                            fontWeight="bold"
+                            foregroundStyle={item.done ? "#2E9A62" : "#6E7480"}
+                            frame={{ width: 24, height: 24, alignment: "center" }}
+                            background={
+                              <RoundedRectangle
+                                fill={item.done ? "#D4EFE0" : "#FFFFFF"}
+                                cornerRadius={7}
+                              />
+                            }
+                          >
+                            {item.done ? "✓" : "○"}
+                          </Text>
+                        </Button>
+
+                        {/* Tapping the task body opens the Edit screen */}
+                        <Button
+                          buttonStyle="borderless"
+                          action={() => {
+                            HapticFeedback.selection()
+                            setEditingItem(item)
+                          }}
+                        >
+                          <HStack spacing={6} alignment="center" frame={{ maxWidth: "infinity", alignment: "leading" }}>
                             <VStack alignment="leading" spacing={2}>
                               <Text
                                 font={14}
@@ -530,10 +597,9 @@ function TodosAppRoot() {
                                 </Text>
                               ) : null}
                             </VStack>
+                            <Spacer />
                           </HStack>
                         </Button>
-
-                        <Spacer />
 
                         {item.badgeText ? (
                           <Text
@@ -558,10 +624,25 @@ function TodosAppRoot() {
                               systemName={item.pinnedToday ? "sun.max.fill" : "sun.max"}
                               font={14}
                               foregroundStyle={item.pinnedToday ? "#D1921B" : "#9AA3B2"}
-                              padding={4}
+                              padding={3}
                             />
                           </Button>
                         ) : null}
+
+                        <Button
+                          buttonStyle="borderless"
+                          action={() => {
+                            HapticFeedback.selection()
+                            setEditingItem(item)
+                          }}
+                        >
+                          <Image
+                            systemName="pencil"
+                            font={12}
+                            foregroundStyle="#9AA3B2"
+                            padding={3}
+                          />
+                        </Button>
                       </HStack>
                     )
                   })}
@@ -611,6 +692,456 @@ function TodosAppRoot() {
           </VStack>
         </ScrollView>
       </VStack>
+    </NavigationStack>
+  )
+}
+
+function shiftIsoDate(isoDate: string, deltaDays: number): string {
+  const m = isoDate.match(/^(\d{4})-(\d{2})-(\d{2})/)
+  const baseUtc = m
+    ? Date.UTC(+m[1], +m[2] - 1, +m[3])
+    : Date.now()
+  const d = new Date(baseUtc + deltaDays * 86400000)
+  const y = d.getUTCFullYear()
+  const mo = String(d.getUTCMonth() + 1).padStart(2, "0")
+  const day = String(d.getUTCDate()).padStart(2, "0")
+  return `${y}-${mo}-${day}`
+}
+
+function EditTodoView({
+  item,
+  onCancel,
+  onSave,
+  onDelete,
+}: {
+  item: EnrichedTodoItem
+  onCancel: () => void
+  onSave: (input: {
+    title: string
+    done: boolean
+    deadlineIso: string | null
+    pinnedToday: boolean
+    priority: TodoPriority
+    category: string
+  }) => Promise<void>
+  onDelete: () => Promise<void>
+}) {
+  const [title, setTitle] = useState<string>(item.title)
+  const [done, setDone] = useState<boolean>(item.done)
+  const [pinnedToday, setPinnedToday] = useState<boolean>(item.pinnedToday)
+  const [deadlineText, setDeadlineText] = useState<string>(
+    item.deadlineIso ? item.deadlineIso.slice(0, 10) : ""
+  )
+  const [priority, setPriority] = useState<TodoPriority>(item.priority)
+  const [category, setCategory] = useState<string>(item.category)
+  const [saving, setSaving] = useState<boolean>(false)
+  const [errMsg, setErrMsg] = useState<string | null>(null)
+
+  const categoryChoices: string[] = [
+    ...CATEGORIES.filter((c) => c.length > 0),
+    ...(item.category && !(CATEGORIES as readonly string[]).includes(item.category)
+      ? [item.category]
+      : []),
+  ]
+
+  async function submitSave() {
+    const cleanTitle = title.trim()
+    if (!cleanTitle) {
+      setErrMsg("Der Aufgabentitel darf nicht leer sein.")
+      return
+    }
+    const cleanDeadline = deadlineText.trim()
+    if (cleanDeadline && !/^\d{4}-\d{2}-\d{2}$/.test(cleanDeadline)) {
+      setErrMsg("Bitte Deadline im Format JJJJ-MM-TT angeben (z. B. 2026-12-15) oder leer lassen.")
+      return
+    }
+    setErrMsg(null)
+    setSaving(true)
+    try {
+      HapticFeedback.mediumImpact()
+      await onSave({
+        title: cleanTitle,
+        done,
+        deadlineIso: cleanDeadline || null,
+        pinnedToday,
+        priority,
+        category,
+      })
+    } catch (e: any) {
+      setErrMsg(e?.message || "Änderungen konnten nicht gespeichert werden.")
+      setSaving(false)
+    }
+  }
+
+  async function confirmDelete() {
+    const ok = await Dialog.confirm({
+      title: "Aufgabe löschen?",
+      message: `„${item.title}“ wird in Notion ins Archiv verschoben.`,
+      confirmLabel: "Löschen",
+      cancelLabel: "Abbrechen",
+    })
+    if (!ok) return
+    setSaving(true)
+    try {
+      HapticFeedback.notificationWarning()
+      await onDelete()
+    } catch (e: any) {
+      setErrMsg(e?.message || "Aufgabe konnte nicht gelöscht werden.")
+      setSaving(false)
+    }
+  }
+
+  const now = new Date()
+
+  return (
+    <NavigationStack>
+      <ScrollView>
+        <VStack
+          spacing={14}
+          padding={16}
+          alignment="leading"
+          background="#F5F6FA"
+          navigationTitle="Aufgabe bearbeiten"
+          navigationBarTitleDisplayMode="inline"
+        >
+          <HStack alignment="center">
+            <Button buttonStyle="borderless" action={onCancel}>
+              <Text font={14} fontWeight="medium" foregroundStyle="#6E7480">
+                Abbrechen
+              </Text>
+            </Button>
+            <Spacer />
+            <Button
+              buttonStyle="borderless"
+              action={() => {
+                if (!saving) void submitSave()
+              }}
+            >
+              <Text font={14} fontWeight="bold" foregroundStyle="#3B63F5">
+                {saving ? "Speichert …" : "Speichern"}
+              </Text>
+            </Button>
+          </HStack>
+
+          {errMsg ? (
+            <HStack
+              spacing={8}
+              padding={12}
+              frame={{ maxWidth: "infinity", alignment: "leading" }}
+              background={<RoundedRectangle fill="#FDE8E1" cornerRadius={12} />}
+            >
+              <Image systemName="exclamationmark.triangle.fill" font={14} foregroundStyle="#E56A43" />
+              <Text font={12} foregroundStyle="#9E2F12">
+                {errMsg}
+              </Text>
+            </HStack>
+          ) : null}
+
+          {/* Title & Status */}
+          <VStack
+            spacing={10}
+            alignment="leading"
+            padding={14}
+            frame={{ maxWidth: "infinity", alignment: "leading" }}
+            background={<RoundedRectangle fill="#FFFFFF" cornerRadius={16} />}
+          >
+            <Text font={11} fontWeight="semibold" foregroundStyle="#6E7480" kerning={0.5}>
+              AUFGABE & STATUS
+            </Text>
+
+            <VStack padding={10} background={<RoundedRectangle fill="#F3F5FA" cornerRadius={10} />}>
+              <TextField
+                title="Aufgabe"
+                prompt="Aufgabentext"
+                value={title}
+                onChanged={setTitle}
+              />
+            </VStack>
+
+            <HStack spacing={8}>
+              <Button
+                buttonStyle="borderless"
+                action={() => {
+                  HapticFeedback.selection()
+                  setPinnedToday(!pinnedToday)
+                }}
+              >
+                <HStack
+                  spacing={5}
+                  alignment="center"
+                  padding={{ horizontal: 11, vertical: 7 }}
+                  background={<Capsule fill={pinnedToday ? "#FDF1D2" : "#F1F3F8"} />}
+                >
+                  <Image
+                    systemName={pinnedToday ? "sun.max.fill" : "sun.max"}
+                    font={12}
+                    foregroundStyle={pinnedToday ? "#C98A14" : "#6E7480"}
+                  />
+                  <Text
+                    font={12}
+                    fontWeight="semibold"
+                    foregroundStyle={pinnedToday ? "#9C6908" : "#5A6270"}
+                  >
+                    {pinnedToday ? "Heute gepinnt" : "Auf Heute pinnen"}
+                  </Text>
+                </HStack>
+              </Button>
+
+              <Button
+                buttonStyle="borderless"
+                action={() => {
+                  HapticFeedback.selection()
+                  setDone(!done)
+                }}
+              >
+                <HStack
+                  spacing={5}
+                  alignment="center"
+                  padding={{ horizontal: 11, vertical: 7 }}
+                  background={<Capsule fill={done ? "#DEF3E7" : "#F1F3F8"} />}
+                >
+                  <Text
+                    font={12}
+                    fontWeight="semibold"
+                    foregroundStyle={done ? "#2E9A62" : "#5A6270"}
+                  >
+                    {done ? "Erledigt ✓" : "Offen ○"}
+                  </Text>
+                </HStack>
+              </Button>
+            </HStack>
+          </VStack>
+
+          {/* Deadline */}
+          <VStack
+            spacing={10}
+            alignment="leading"
+            padding={14}
+            frame={{ maxWidth: "infinity", alignment: "leading" }}
+            background={<RoundedRectangle fill="#FFFFFF" cornerRadius={16} />}
+          >
+            <Text font={11} fontWeight="semibold" foregroundStyle="#6E7480" kerning={0.5}>
+              DEADLINE (OPTIONAL)
+            </Text>
+
+            <ScrollView axes="horizontal" scrollIndicator="never">
+              <HStack spacing={6}>
+                {(
+                  [
+                    { label: "Ohne", val: "" },
+                    { label: "Heute", val: berlinIsoDate(now) },
+                    { label: "Morgen", val: addDaysIso(now, 1) },
+                    { label: "+3 Tage", val: addDaysIso(now, 3) },
+                    { label: "+7 Tage", val: addDaysIso(now, 7) },
+                    { label: "+14 Tage", val: addDaysIso(now, 14) },
+                  ] as const
+                ).map((preset) => {
+                  const active = deadlineText.trim() === preset.val
+                  return (
+                    <Button
+                      buttonStyle="borderless"
+                      action={() => {
+                        HapticFeedback.selection()
+                        setDeadlineText(preset.val)
+                      }}
+                    >
+                      <Text
+                        font={11}
+                        fontWeight={active ? "bold" : "semibold"}
+                        foregroundStyle={active ? "#FFFFFF" : "#5A6270"}
+                        padding={{ horizontal: 10, vertical: 5 }}
+                        background={<Capsule fill={active ? "#4D74FF" : "#F1F3F8"} />}
+                      >
+                        {preset.label}
+                      </Text>
+                    </Button>
+                  )
+                })}
+              </HStack>
+            </ScrollView>
+
+            <HStack spacing={8} alignment="center">
+              <VStack
+                padding={10}
+                frame={{ maxWidth: "infinity" }}
+                background={<RoundedRectangle fill="#F3F5FA" cornerRadius={10} />}
+              >
+                <TextField
+                  title="Datum"
+                  prompt="JJJJ-MM-TT (leer = ohne Deadline)"
+                  value={deadlineText}
+                  onChanged={setDeadlineText}
+                />
+              </VStack>
+
+              <Button
+                buttonStyle="borderless"
+                action={() => {
+                  HapticFeedback.selection()
+                  setDeadlineText(shiftIsoDate(deadlineText || berlinIsoDate(now), -1))
+                }}
+              >
+                <Text
+                  font={12}
+                  fontWeight="bold"
+                  foregroundStyle="#5A6270"
+                  padding={{ horizontal: 9, vertical: 9 }}
+                  background={<RoundedRectangle fill="#F1F3F8" cornerRadius={9} />}
+                >
+                  −1T
+                </Text>
+              </Button>
+
+              <Button
+                buttonStyle="borderless"
+                action={() => {
+                  HapticFeedback.selection()
+                  setDeadlineText(shiftIsoDate(deadlineText || berlinIsoDate(now), 1))
+                }}
+              >
+                <Text
+                  font={12}
+                  fontWeight="bold"
+                  foregroundStyle="#5A6270"
+                  padding={{ horizontal: 9, vertical: 9 }}
+                  background={<RoundedRectangle fill="#F1F3F8" cornerRadius={9} />}
+                >
+                  +1T
+                </Text>
+              </Button>
+            </HStack>
+          </VStack>
+
+          {/* Priority & Category */}
+          <VStack
+            spacing={10}
+            alignment="leading"
+            padding={14}
+            frame={{ maxWidth: "infinity", alignment: "leading" }}
+            background={<RoundedRectangle fill="#FFFFFF" cornerRadius={16} />}
+          >
+            <Text font={11} fontWeight="semibold" foregroundStyle="#6E7480" kerning={0.5}>
+              PRIORITÄT & KATEGORIE
+            </Text>
+
+            <HStack spacing={6}>
+              {PRIORITIES.map((p) => {
+                const active = priority === p.key
+                return (
+                  <Button
+                    buttonStyle="borderless"
+                    action={() => {
+                      HapticFeedback.selection()
+                      setPriority(p.key)
+                    }}
+                  >
+                    <Text
+                      font={12}
+                      fontWeight={active ? "bold" : "medium"}
+                      foregroundStyle={active ? "#1F2328" : "#6E7480"}
+                      padding={{ horizontal: 10, vertical: 6 }}
+                      background={<Capsule fill={active ? "#FDF1D2" : "#F1F3F8"} />}
+                    >
+                      {p.label}
+                    </Text>
+                  </Button>
+                )
+              })}
+            </HStack>
+
+            <ScrollView axes="horizontal" scrollIndicator="never">
+              <HStack spacing={6}>
+                <Button
+                  buttonStyle="borderless"
+                  action={() => {
+                    HapticFeedback.selection()
+                    setCategory("")
+                  }}
+                >
+                  <Text
+                    font={12}
+                    fontWeight={category === "" ? "bold" : "medium"}
+                    foregroundStyle={category === "" ? "#3B63F5" : "#6E7480"}
+                    padding={{ horizontal: 10, vertical: 6 }}
+                    background={<Capsule fill={category === "" ? "#E8EEFF" : "#F1F3F8"} />}
+                  >
+                    Keine
+                  </Text>
+                </Button>
+                {categoryChoices.map((cat) => {
+                  const active = category === cat
+                  return (
+                    <Button
+                      buttonStyle="borderless"
+                      action={() => {
+                        HapticFeedback.selection()
+                        setCategory(cat)
+                      }}
+                    >
+                      <Text
+                        font={12}
+                        fontWeight={active ? "bold" : "medium"}
+                        foregroundStyle={active ? "#3B63F5" : "#6E7480"}
+                        padding={{ horizontal: 10, vertical: 6 }}
+                        background={<Capsule fill={active ? "#E8EEFF" : "#F1F3F8"} />}
+                      >
+                        {cat}
+                      </Text>
+                    </Button>
+                  )
+                })}
+              </HStack>
+            </ScrollView>
+          </VStack>
+
+          {/* Primary Save & Delete Actions */}
+          <VStack spacing={10} padding={{ top: 4 }}>
+            <Button
+              buttonStyle="borderless"
+              action={() => {
+                if (!saving) void submitSave()
+              }}
+            >
+              <HStack
+                spacing={6}
+                alignment="center"
+                padding={{ vertical: 13 }}
+                frame={{ maxWidth: "infinity" }}
+                background={<RoundedRectangle fill="#4D74FF" cornerRadius={14} />}
+              >
+                <Spacer />
+                <Image systemName="checkmark.circle.fill" font={15} foregroundStyle="#FFFFFF" />
+                <Text font={14} fontWeight="bold" foregroundStyle="#FFFFFF">
+                  {saving ? "Speichere in Notion …" : "Änderungen speichern"}
+                </Text>
+                <Spacer />
+              </HStack>
+            </Button>
+
+            <Button
+              buttonStyle="borderless"
+              action={() => {
+                if (!saving) void confirmDelete()
+              }}
+            >
+              <HStack
+                spacing={6}
+                alignment="center"
+                padding={{ vertical: 11 }}
+                frame={{ maxWidth: "infinity" }}
+                background={<RoundedRectangle fill="#FDE8E1" cornerRadius={12} />}
+              >
+                <Spacer />
+                <Image systemName="trash" font={13} foregroundStyle="#D94830" />
+                <Text font={13} fontWeight="semibold" foregroundStyle="#D94830">
+                  Aufgabe löschen
+                </Text>
+                <Spacer />
+              </HStack>
+            </Button>
+          </VStack>
+        </VStack>
+      </ScrollView>
     </NavigationStack>
   )
 }
